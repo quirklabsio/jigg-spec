@@ -152,15 +152,24 @@ No `header.json` — .jiggsaw is not shelf-scanned.
 ## 6. JiggDissection (shared type)
 
 Dissection is a fully self-contained, immutable geometric description of a
-puzzle in pixel space. Assembly is strictly a runtime interpretation layer
-over it.
+puzzle's cut. Assembly is strictly a runtime interpretation layer over it.
+
+**The geometry in the file is authoritative; the algorithm that produced it
+is not.** A reader MUST be able to rebuild every piece outline from this
+section alone, without the producer's code.
 
 Present in both `.jiggsaw` (default cut) and `.jiggstate` (runtime cut).
 In `.jiggstate`: user's choice at game creation. May differ from default.
 Written once. Immutable for the life of the playthrough.
 
-Whimsy shape definitions live here — not in the manifest.
-The manifest signals `cutStyle`; the dissection owns the shapes.
+The manifest signals `cutStyle`; the dissection owns the cut.
+
+**Scope: grid-only.** Version 1.1 defines shared-boundary geometry for
+grid-based boards, matching Chop's current output. It is not the final
+representation for arbitrary authored piece layouts. Supporting those will
+require a new geometry kind (likely boundaries between piece identities,
+plus explicit exterior boundaries and a defined ordering of boundaries
+around each piece) and a further spec version bump.
 
 Top-level fields:
 - `puzzleUri` — binding to the puzzle this cut belongs to. References
@@ -168,51 +177,155 @@ Top-level fields:
   a dissection is never valid against a different puzzle. On load, engines
   SHOULD verify it matches the manifest of the containing bundle; mismatch
   is invalid state.
-- `specVersion` — see §10. All entries within one archive MUST share the
-  bundle's major version.
-- `image: { width, height }` — defines the canonical pixel space for all
-  piece geometry. All `canonical` coordinates are expressed in pixel space
-  of these dimensions. All canonical coordinates MUST be expressed in this
-  coordinate space — no alternative scaling is valid within Dissection.
-  Engines MUST NOT use `JiggManifest.image` dimensions for geometry work
-  at runtime.
+- `specVersion` — see §10. Stamped per document: a `JiggDissection` in this
+  shape is `1.1`.
+- `image: { width, height }` — the pixel size of the image this cut belongs
+  to. Engines MUST NOT use `JiggManifest.image` dimensions for geometry work
+  at runtime. Pixel scale is otherwise a rendering fact: geometry is stored
+  in piece units (below), not pixels.
 - `palette` — required. Canonical k-means palette derived during Chop from
-  `PieceDefinition.meanColor` values. Not recomputed at runtime. Must remain
+  `PieceMeta.meanColor` values. Not recomputed at runtime. Must remain
   consistent with `meanColor`. Immutable for the life of the dissection.
   Source of truth when `JiggAssembly.palette` is absent.
+- `cols`, `rows` — required. The grid. Positive integers.
+- `unitsPerPiece` — required. Fixed-point units per piece side, on each axis.
+  Every current producer writes `10000`.
+- `seams` — required. The cut geometry: every shared boundary between two
+  adjacent cells, stored once (below).
+- `pieces` — `PieceMeta[]`, one per cell.
+- `whimsies` — optional `Record<string, WhimsyDefinition>`.
 
-`PieceDefinition`:
-- `id` — sequential, scoped to dissection e.g. "p-001"
-- `templateId` — key into templates Record
-- `edges: { top, right, bottom, left }` — each value `"flat" | "tab" | "blank"`.
-  `flat` = border edge. `tab` / `blank` = connectors. `edgeType` classification
-  (`corner` / `edge` / `interior`) is derivable at runtime and not stored.
-- `canonical: { x, y }` — position in pixel space of `image.width / image.height`,
-  origin top-left. Rotation is absent — rotation is a runtime property
-  (`PieceState.rot`) and never affects canonical geometry.
-- `index` — 1-based, left-to-right top-to-bottom. Stable across cut styles.
-- `meanColor` — arithmetic mean of pixels sampled across piece boundary.
-  sRGB color space. Euclidean distance for nearest centroid mapping.
-  Computed once at cut-time. Immutable. Engine maps to nearest centroid in
-  JiggAssembly.palette at runtime. If palette changes, only palette updated —
-  no piece records touched.
-- `whimsyId` — absent for standard pieces
+### Coordinate space
 
-Edge complementarity: every non-border edge (`tab` or `blank`) MUST have a
-complementary matching edge on the geometrically adjacent piece within the
-same dissection. Complementary edges are inverse pairs: `tab ↔ blank`.
-`flat` edges are unpaired. **Producers MUST emit dissections satisfying this
-rule. Engines MAY validate it on load.** The obligation sits with the
-generator; validation by consumers is optional defense.
+Board-global, integer, fixed-point per piece. Cell `(col, row)` spans
+`[col·U, (col+1)·U] × [row·U, (row+1)·U]`, where `U = unitsPerPiece`.
+Origin is the board's top-left corner. **X increases rightward; Y increases
+downward.** The board spans `cols·U × rows·U`. One unit on the X axis is
+`1/U` of a piece's width, and on the Y axis `1/U` of a piece's height —
+the axes scale independently when rendered. Every seam coordinate MUST be an
+integer (a producer and verifier rule; the type system cannot express it).
 
-`PieceTemplate` — id, path (SVG), width, height, anchorPoint
-Templates Record keyed by templateId for O(1) lookup — hydrated once on load.
+To render at a piece size of `W × H` pixels, a coordinate converts as
+`x · W / U` and `y · H / U`, **multiplying before dividing**. Computing
+`x / U · W` can round differently; every conversion uses the one order.
 
-`WhimsyDefinition` — may span one or more pieces.
-Membership derived at runtime by filtering PieceDefinition on whimsyId.
+### `Seam`
 
-Deferred: `.jiggcut` template packs — cutId and cutVersion fields added when
-introduced. Templates remain snapshotted inline for game integrity.
+`{ colA, rowA, colB, rowB, points }`.
+
+- **Adjacency.** `(colA, rowA)` and `(colB, rowB)` are grid-adjacent:
+  `|colA − colB| + |rowA − rowB| = 1`. A is the lower cell by `(row, col)`:
+  `rowA < rowB`, or `rowA = rowB` and `colA < colB`.
+- **Orientation, derived.** If `colA = colB` the cells are vertically
+  adjacent and the seam is a horizontal line along `y = rowB·U`, with points
+  running **left → right**. If `rowA = rowB` the cells are horizontally
+  adjacent and the seam is a vertical line along `x = colB·U`, with points
+  running **top → bottom**. No `direction` field is stored.
+- **Points.** Exactly 19 points: `P0`, then six cubic Bézier curves sharing
+  endpoints. Curve `k` (`k = 0…5`) runs from `P(3k)` with control points
+  `P(3k+1)` and `P(3k+2)` to endpoint `P(3k+3)`. Each point is `{ x, y }`.
+- **Corner matching.** `P0` and `P18` are exactly the two grid corners the
+  seam connects — integer multiples of `U` on both axes. For a horizontal
+  seam: `P0 = (colA·U, rowB·U)`, `P18 = ((colA+1)·U, rowB·U)`. For a
+  vertical seam: `P0 = (colB·U, rowA·U)`, `P18 = (colB·U, (rowA+1)·U)`.
+  This is what makes adjacent boundaries connect and rebuilt outlines close.
+- **Point roles.** A 1.1 seam is one tab with a fixed layout, not six
+  arbitrary cubics: `P0` and `P18` are the grid corners; `P3` and `P15` are
+  the neck points, where the tab leaves and rejoins the seam's baseline; `P9`
+  is the tab tip. The baseline between the corners need not lie on the grid
+  line — only `P0` and `P18` are pinned to it.
+- **Tab ownership, derived — normative definition.** Every interior seam has
+  exactly one tab. For a horizontal seam, `P9.y > P3.y` means the tab
+  protrudes into B (A owns it), and `P9.y < P3.y` means it protrudes into A
+  (B owns it). For a vertical seam, compare `x` the same way. `P9` and `P3`
+  never have the same coordinate on that axis; a seam where they do is
+  invalid. Y increases downward. A different tab layout is a new
+  `cut_algo_version` and a further spec version.
+
+### Completeness and exterior edges
+
+A dissection holds exactly one seam per interior boundary:
+`(cols − 1)·rows + cols·(rows − 1)` seams, none duplicated, none flat.
+Exterior edges are not stored: each board edge is a straight line between
+adjacent grid corners. A cell side with no bounding seam is an exterior
+side, and is flat.
+
+### `PieceMeta`
+
+- `id` — stable identity, scoped to the dissection.
+- `index` — MUST equal `row·cols + col` for the piece's cell. This is how a
+  reader locates a piece's four bounding seams; no separate `col`/`row` is
+  stored.
+- `meanColor` — arithmetic mean of pixels sampled across the piece. sRGB
+  color space. Euclidean distance for nearest-centroid mapping. Computed
+  once at cut-time. Immutable. Never affects geometry; excluded from the
+  integrity hash. If palette changes, only palette is updated — no piece
+  records are touched.
+- `whimsyId` — absent for standard pieces.
+
+Per-side `flat` / `tab` / `blank` is derivable and not stored: a side with
+no bounding seam is `flat`; a side whose seam's tab this cell owns is `tab`;
+otherwise `blank`.
+
+`WhimsyDefinition` — `{ id, name }`. Name-level only; carries no geometry.
+May span one or more pieces. Membership derived at runtime by filtering
+`PieceMeta` on `whimsyId`.
+
+### Rebuilding a piece outline
+
+For the piece at `(col, row)`, with `U = unitsPerPiece`:
+
+```
+start at the cell's top-left corner (col·U, row·U)
+for side in [top, right, bottom, left]:      # clockwise
+  seam = the seam bounding this side, if any:
+    top    → seam with (colA, rowA, colB, rowB) = (col, row−1, col, row)
+    right  → seam with (col, row, col+1, row)
+    bottom → seam with (col, row, col, row+1)
+    left   → seam with (col−1, row, col, row)
+  if no seam:
+    one straight segment to the side's end corner
+      (top → top-right, right → bottom-right,
+       bottom → bottom-left, left → top-left)
+  else:
+    pts = seam.points                 for top and right
+    pts = reverse(seam.points)        for bottom and left
+    for k in 0..5:
+      cubic segment: control 1 = pts[3k+1], control 2 = pts[3k+2],
+                     end = pts[3k+3]
+close the path
+```
+
+Reversing the 19-point array and regrouping it in threes is the whole
+operation for bottom and left: it already orders each curve's control
+points correctly. Do not additionally swap control points — that undoes the
+correct order and draws a different curve. No connecting segment is needed
+between a corner and a seam's first point: corner matching guarantees they
+coincide.
+
+### Geometry integrity hash
+
+A hash over the geometry alone, so that two dissections with the same cut
+compare equal regardless of metadata.
+
+- **Canonical object:** exactly `{ cols, rows, unitsPerPiece, seams }`.
+  `pieces`, `meanColor`, `palette`, `image`, `puzzleUri` and `specVersion`
+  are excluded.
+- **Points** serialize as `{ "x": <int>, "y": <int> }` objects, not tuples.
+- **Coordinates MUST be integers.** A producer MUST NOT emit, and a verifier
+  MUST reject, a seam with a non-integer coordinate.
+- **Seam order:** ascending by `(rowA, colA, rowB, colB)`.
+- **Serialization:** RFC 8785 JSON Canonicalization Scheme (JCS) of the
+  canonical object.
+- **Algorithm and encoding:** SHA-256 over the UTF-8 bytes of that
+  serialization, written as `sha256-` followed by the unpadded base64url
+  digest.
+- Producers MUST compute it from the exact geometry they emit. Verifiers MAY
+  recompute it and MUST treat a mismatch as a corrupt dissection.
+- It identifies a cut's geometry, **not a board**: it is not `BoardId`.
+
+Deferred: `.jiggcut` cut packs — `cutId` and `cutVersion` fields added when
+introduced.
 
 ---
 
@@ -363,7 +476,7 @@ It is never derived from the spatial graph.
 On save: write each connected piece's current group ID as clusterId,
 subject to the boundary rule below.
 On load: group pieces by clusterId to reconstruct runtime groups.
-Derive group origin from the lowest PieceDefinition.index member's world pos.
+Derive group origin from the lowest PieceMeta.index member's world pos.
 All other members' local offsets are computed from that origin.
 
 Cluster merge is only valid when all participating pieces satisfy snap
@@ -371,9 +484,9 @@ conditions, including rotation compatibility. Engines MUST NOT merge
 clusters with incompatible rotations.
 
 Cluster merging: larger group survives. If equal size, the cluster whose
-origin piece has the lower PieceDefinition.index survives. Absorbed group
+origin piece has the lower PieceMeta.index survives. Absorbed group
 ID is deleted. Absorbed pieces take the survivor ID. The surviving cluster's
-origin piece (lowest PieceDefinition.index) MUST remain fixed in world space.
+origin piece (lowest PieceMeta.index) MUST remain fixed in world space.
 All absorbed piece positions MUST be recomputed relative to that origin.
 
 No cluster breakup exists.
@@ -484,7 +597,8 @@ Applies to all three formats.
 contract: it increments only on breaking change — a change such that a
 conforming engine for major N cannot safely read a major N+1 file.
 **Minor** increments on additive change (new optional JSON fields, new
-optional zip entries, new URI extension types) and is informational.
+optional zip entries, new URI extension types) and is informational — except
+under the pre-production exception below.
 Engines compare majors only; a higher minor within the same major MUST NOT
 affect load or save behavior — the unknown-field and unknown-entry rules
 below are what make additive changes safe.
@@ -514,6 +628,32 @@ version; they MUST NOT silently drop content or persist any modification.
 **Consistency within an archive.** All entries within one archive MUST
 share the bundle's major version. Minors MAY differ (entries are written
 at different times).
+
+**Versions are stamped per document, not as one spec-wide number.** Each
+JSON document (`JiggManifest`, `JiggDissection`, `JiggAssembly`,
+`JiggHeader`) carries the version of its own shape. A document whose shape
+did not change keeps its version when another document's shape moves. The
+first real case: `JiggDissection` moved to `1.1` (seams, §6) while
+`JiggAssembly` stayed `1.0`; both share major `1`, so the rule above holds.
+
+**Pre-production exception (minor bumps for breaking change).** A document
+type that has never had a production write MAY take a breaking change as a
+minor bump. The exception is scoped per document type, never format-wide,
+and ends for that type at its first production write — not when a table or
+schema for it exists. After that write, a breaking change to it is a major
+bump, without exception.
+
+- `JiggAssembly` has a production producer and is never covered.
+- `JiggDissection` is covered today. Its `1.0 → 1.1` change (§6: `seams`
+  replace `PieceDefinition`/`PieceTemplate`/`edges`) is breaking and is
+  stamped as a minor under this exception. The exception ends at the first
+  production write of a `JiggDissection`-shaped cut to a real `cuts` table.
+
+**Transport feeds are not spec documents.** Jigg's internal daily feed (the
+`daily_variant_cuts` table and the `/daily` response's `cut` field) carries
+seam geometry in the §6 canonical form but is a scratch transport, not a
+spec document: it has no `mimetype`, zip entry or `specVersion`, and writing
+to it is not a production write of any document type above.
 
 **Immutability boundary.** `.jiggsaw` content and `glue.json` +
 `dissection.json` within `.jiggstate` are immutable regardless of version
@@ -556,8 +696,9 @@ in the referenced section. On any discrepancy, the referenced section wins.
 - JiggGlue.puzzleUri mismatch on load is fatal — abort immediately (§7)
 - Dissection.puzzleUri SHOULD be verified against the containing bundle (§6)
 - assemblyHash on header computed over exact archive bytes, no reformatting (§8)
-- Edge complementarity: producers MUST emit valid dissections; engines MAY
-  validate on load (§6)
+- Seams: one per interior boundary, integer coordinates, corners matched;
+  producers MUST emit them so; engines MAY validate on load (§6)
+- Seam geometry converts to pixels multiply-then-divide (§6)
 - Rotation is runtime-only. Engines MUST NOT apply or assume any rotation
   when reading canonical geometry from Dissection (§6)
 - Unknown fields ignored; unknown zip entries preserved byte-for-byte (§10)
@@ -613,16 +754,19 @@ in the referenced section. On any discrepancy, the referenced section wins.
 | Single global coordinate space | No transforms on stage transition. Clusters trivial. No drift. |
 | `pos` stability scoped to non-bench transitions | Bench → table creates pos for the first time — no-transform rule applies between non-bench stages only |
 | Global coordinate space engine-defined | No implicit normalization assumed. Origin and scale are engine concerns. |
-| `meanColor` immutable on `PieceDefinition` | Palette mapping is runtime — regenerating palette touches one array not 500+ records |
+| `meanColor` immutable on `PieceMeta` | Palette mapping is runtime — regenerating palette touches one array not 500+ records |
 | sRGB + Euclidean distance | Deterministic palette mapping across clients |
 | `palette` on `JiggAssembly` only | Playthrough concern — product is not affected |
 | `palette` persists on assembly | Playthrough preference — user's centroid choices survive reload |
-| `edges` replaces `edgeType` | Connectivity is explicit and directional. `edgeType` was a lossy classification — derivable at runtime from `edges`. Deterministic neighbor matching requires per-edge data. |
-| Edge complementarity is a producer obligation | Generators MUST emit valid dissections; consumer validation is optional defense, not the enforcement point |
+| Geometry is shared boundaries (`seams`), not piece outlines (1.1) | What the cutter produces natively; each interior boundary stored once, so two pieces can never disagree about their shared edge. Rebuilding an outline is a small mechanical step (§6). Replaced `PieceDefinition`/`PieceTemplate`/`edges`. |
+| No `direction`, `hasTab` or `edges` stored | Each is derivable from cells and points. A stored copy inside the hashed geometry could disagree with the points, and the points would have to win. |
+| Integer fixed-point per-piece units, `unitsPerPiece` = 10000 | Exact, hashable, resolution-independent; ≈0.03 px at typical piece sizes. Changing it changes every hash. |
+| Grid-only geometry in 1.1 | Matches the only producer. Authored layouts need a new geometry kind, not a partial generalization of this one. |
+| Seam validity is a producer obligation | Generators MUST emit complete, corner-matched, integer seams; consumer validation is optional defense, not the enforcement point |
 | `image` on `JiggDissection` | Dissection owns its coordinate space. Engine no longer depends on `JiggManifest.image` during runtime geometry work. |
 | `puzzleUri` on `JiggDissection` | A cut is never valid against a different puzzle — dissection carries its own binding rather than relying on container context |
 | `palette` on `JiggDissection` | Canonical palette is a product of the cut, not the playthrough. Dissection owns the baseline; Assembly overrides it. Prevents recomputation drift and Dissection mutation. |
-| `rot` removed from `canonical` | Canonical position is definitionally unrotated. Rotation is a runtime property (`PieceState.rot`) — it has no place in dissection geometry. |
+| No rotation in dissection geometry | A piece's canonical position (its cell) is definitionally unrotated. Rotation is a runtime property (`PieceState.rot`) — it has no place in dissection geometry. |
 | Integrity severity tiers | Metadata changes don't corrupt a 90%-complete save |
 | Runtime dissection is sovereign | User chose their cut — artist default changes are informational only |
 | `assemblyHash` over exact bytes, no normalization | Removes ambiguity across serializers — any reformatting produces a different hash |
@@ -639,8 +783,7 @@ in the referenced section. On any discrepancy, the referenced section wins.
 
 - **Tags** — controlled vocabulary tag registry. TagId type and TAG_REGISTRY
   planned in future tags.ts.
-- **`.jiggcut` template packs** — JiggDissection will add cutId and cutVersion.
-  Templates remain snapshotted inline for game integrity.
+- **`.jiggcut` cut packs** — JiggDissection will add cutId and cutVersion.
 - **Attribution Registry** — maps JiggUri to full entity records.
 - **Multiplayer / conflict resolution** — JiggGlue.uri enables sync.
   Merge precedence deferred pending multiplayer requirements.

@@ -10,9 +10,10 @@
 export type HexCode     = string;
 
 /**
- * `{major}.{minor}`. Major carries the compatibility contract (§10) —
- * engines compare majors only. Minor increments on additive change and is
- * informational.
+ * `{major}.{minor}`, stamped per document (§10). Major carries the
+ * compatibility contract — engines compare majors only. Minor increments on
+ * additive change and is informational, except under §10's pre-production
+ * exception.
  */
 export type SpecVersion = `${number}.${number}`;
 
@@ -79,27 +80,32 @@ export interface JiggSaw {
   assets: Record<string, ArrayBuffer>;
 }
 
-export interface PieceTemplate {
-  id: string;
-  path: string;
-  width: number;
-  height: number;
-  anchorPoint: Point;
+/**
+ * One shared boundary between two grid-adjacent cells (§6). Cell A is the
+ * lower of the pair by (row, col). Which cell owns the tab, and whether the
+ * boundary runs horizontally or vertically, are derived from these fields and
+ * the points — never stored.
+ *
+ * `points`: exactly 19 integer points in board-global unitsPerPiece space —
+ * P0, then six cubic Béziers as (control 1, control 2, endpoint) triples.
+ * Between vertically adjacent cells the seam runs left → right; between
+ * horizontally adjacent cells, top → bottom. Point roles are fixed: P0 and
+ * P18 are grid corners, P3 and P15 the necks, P9 the tab tip.
+ */
+export interface Seam {
+  colA: number;
+  rowA: number;
+  colB: number;
+  rowB: number;
+  points: Point[];
 }
 
-export interface PieceDefinition {
+/**
+ * Per-piece metadata. Geometry lives in `JiggDissection.seams`, not here.
+ * `index` MUST equal `row * cols + col` for the piece's grid cell.
+ */
+export interface PieceMeta {
   id: string;
-  templateId: string;
-  edges: {
-    top: "flat" | "tab" | "blank";
-    right: "flat" | "tab" | "blank";
-    bottom: "flat" | "tab" | "blank";
-    left: "flat" | "tab" | "blank";
-  };
-  canonical: {
-    x: number;
-    y: number;
-  };
   index: number;
   meanColor: HexCode;
   whimsyId?: string;
@@ -123,8 +129,12 @@ export interface JiggDissection {
     height: number;
   };
   palette: HexCode[];
-  pieces: PieceDefinition[];
-  templates: Record<string, PieceTemplate>;
+  cols: number;
+  rows: number;
+  /** Fixed-point units per piece side, on each axis. 10000 for every current producer. */
+  unitsPerPiece: number;
+  seams: Seam[];
+  pieces: PieceMeta[];
   whimsies?: Record<string, WhimsyDefinition>;
 }
 
@@ -158,7 +168,7 @@ export interface PieceState {
    * stage changes are logical only.
    * Exception: cluster merge operations may recompute pos of absorbed pieces
    * to maintain rigid group structure. The surviving cluster's origin piece
-   * (lowest PieceDefinition.index) MUST remain fixed in world space.
+   * (lowest PieceMeta.index) MUST remain fixed in world space.
    */
   pos?: Point;
   /**
