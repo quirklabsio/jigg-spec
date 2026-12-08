@@ -17,9 +17,14 @@ export type HexCode     = string;
  */
 export type SpecVersion = `${number}.${number}`;
 
-export type ImageSource = "embedded" | "url";
-
-type CoreUriType = "artist" | "org" | "puzzle" | "state";
+type CoreUriType =
+  | "artist"
+  | "org"
+  | "puzzle"
+  | "artwork"
+  | "cut"
+  | "board"
+  | "attempt";
 type ExtensionUriType = `${string}.${string}`;
 export type JiggUri = `jigg:${CoreUriType | ExtensionUriType}:${string}`;
 
@@ -51,33 +56,70 @@ export interface Attribution {
   uri?: JiggUri;
 }
 
+export type ManifestEntryLayer = "product" | "player";
+export type KnownManifestEntryType =
+  | "header"
+  | "artwork"
+  | "cut"
+  | "board"
+  | "attempt";
+// Open like AttributionRole: readers must tolerate entry types they don't
+// recognize (§10). Known leak: the fallback also lets the second branch's
+// `type` be the literal "header"; it still catches the real mistake (a
+// non-header entry missing its uri), which a flat optional-everywhere shape
+// would not.
+export type ManifestEntryType = KnownManifestEntryType | (string & {});
+
+/** `specVersion` and `uri` are absent only for the `header` entry (§5). */
+export type ManifestEntry =
+  | { type: "header"; path: string; layer: "product" }
+  | {
+      type: Exclude<ManifestEntryType, "header">;
+      path: string;
+      layer: ManifestEntryLayer;
+      specVersion: SpecVersion;
+      uri: JiggUri;
+    };
+
+/** The archive's registry (§5). Current stamp: 1.1. */
 export interface JiggManifest {
+  specVersion: SpecVersion;
+  entries: ManifestEntry[];
+  artwork: JiggUri;
+  /** MUST reference a product-layer board (§2). */
+  defaultBoard: JiggUri;
+  extensions?: Record<string, unknown>;
+}
+
+/**
+ * Non-authoritative library projection (§5). No URI — it is not an entity —
+ * and no `specVersion`: versioned by the bundle. MUST NOT contain player-layer
+ * data.
+ */
+export interface JiggHeader {
+  displayTitle: string;
+  credit?: string;
+  /** Path of the top-level thumb.webp. */
+  thumbnail: string;
+  extensions?: Record<string, unknown>;
+}
+
+/**
+ * An immutable image and the facts about it (§5). No `aspectRatio`: it is
+ * derivable from the decoded image. Current stamp: 1.0.
+ */
+export interface JiggArtwork {
   uri: JiggUri;
   specVersion: SpecVersion;
   title: string;
-  aspectRatio?: number;
+  image: { path: string; hash: string };
+  thumbnail: { path: string; hash: string };
   attributions?: Attribution[];
   credit?: string;
   license?: string;
-  cutStyle?: "whimsy";
-  image: {
-    source: ImageSource;
-    path: string;
-    width: number;
-    height: number;
-  };
-  integrity: {
-    dissection?: string;
-    image: string;
-    thumbnail?: string;
-  };
-}
-
-export interface JiggSaw {
-  mimetype: "application/jiggsaw+zip";
-  manifest: JiggManifest;
-  dissection?: JiggDissection;
-  assets: Record<string, ArrayBuffer>;
+  /** ISO 8601. Orders two snapshots of the same artwork URI. */
+  snapshotAt: string;
+  extensions?: Record<string, unknown>;
 }
 
 /**
@@ -101,13 +143,12 @@ export interface Seam {
 }
 
 /**
- * Per-piece metadata. Geometry lives in `JiggDissection.seams`, not here.
+ * Per-piece metadata. Geometry lives in `JiggCut.seams`, not here.
  * `index` MUST equal `row * cols + col` for the piece's grid cell.
  */
 export interface PieceMeta {
   id: string;
   index: number;
-  meanColor: HexCode;
   whimsyId?: string;
 }
 
@@ -116,38 +157,91 @@ export interface WhimsyDefinition {
   name: string;
 }
 
-export interface JiggDissection {
-  /**
-   * Binding to the puzzle this cut belongs to. References JiggManifest.uri.
-   * Second identity anchor alongside JiggGlue.puzzleUri — a dissection is
-   * never valid against a different puzzle.
-   */
-  puzzleUri: JiggUri;
+/**
+ * Provenance only (§6): never read by a solver, never matched against.
+ */
+export interface CutRecipe {
+  generator?: string;
+  generatorVersion?: string;
+  /** Free-form label. */
+  preset?: string;
+  /** The source image's pixel dimensions at generation time. */
+  sourceImageDimensions?: { width: number; height: number };
+  decoder?: string;
+  decoderVersion?: string;
+  seed?: number;
+  /** Present when image analysis shaped the geometry. */
+  sourceArtworkUri?: JiggUri;
+}
+
+/**
+ * Immutable piece geometry, independent of any artwork (§6). Configuration is
+ * exactly `cols`/`rows`/`cutStyle`, compared directly — no match key is
+ * stored. Current stamp: 1.2.
+ */
+export interface JiggCut {
+  uri: JiggUri;
   specVersion: SpecVersion;
-  image: {
-    width: number;
-    height: number;
-  };
-  palette: HexCode[];
   cols: number;
   rows: number;
   /** Fixed-point units per piece side, on each axis. 10000 for every current producer. */
   unitsPerPiece: number;
   seams: Seam[];
+  integrity: {
+    /** `sha256-<base64url>` of the JCS-serialized geometry (§6). */
+    geometry: string;
+  };
   pieces: PieceMeta[];
   whimsies?: Record<string, WhimsyDefinition>;
+  /** Absent is treated as "grid". */
+  cutStyle?: "whimsy";
+  recipe?: CutRecipe;
+  extensions?: Record<string, unknown>;
 }
 
 /**
- * Named after puzzle glue — the physical product used to seal and preserve
- * a completed jigsaw. JiggGlue permanently binds a playthrough to its puzzle.
- * Written once at game creation, never mutated.
+ * An artwork + cut + fit composition (§5).
+ *
+ * No `fit` field. spec.md §5 names it but leaves its representation
+ * undefined; until it is defined, a cut's board space maps onto the whole
+ * image, each axis scaled independently, with no stored field. It is listed
+ * in Deferred (§13) on purpose — don't add one.
+ *
+ * Current stamp: 1.0.
  */
-export interface JiggGlue {
+export interface JiggBoard {
   uri: JiggUri;
-  puzzleUri: JiggUri;
-  manifestHash: string;
+  specVersion: SpecVersion;
+  artworkUri: JiggUri;
+  cutUri: JiggUri;
+  /** Override; absent means use the artwork's title. */
+  title?: string;
+  /**
+   * Non-authoritative hint. Exactly one entry per piece, in PieceMeta.index
+   * order, when present.
+   */
+  representativeColor?: HexCode[];
+  /** Non-authoritative hint: k-means centroids, in producer order. */
+  palette?: HexCode[];
+  extensions?: Record<string, unknown>;
+}
+
+/**
+ * One effort to solve one board, with its State serialized inline (§7).
+ * `boardUri` is the sole identity binding. `completed` and `abandoned` are
+ * terminal. Current stamp: 1.0.
+ */
+export interface JiggAttempt {
+  uri: JiggUri;
+  specVersion: SpecVersion;
+  boardUri: JiggUri;
+  /** ISO 8601. */
   createdAt: string;
+  status: "started" | "completed" | "abandoned";
+  state: JiggAssembly;
+  /** Path of attempts/{token}.moves.jsonl; absent means no log. */
+  movesLog?: string;
+  extensions?: Record<string, unknown>;
 }
 
 export interface StageDefinition {
@@ -174,7 +268,7 @@ export interface PieceState {
   /**
    * Degrees. Must be one of {0, 90, 180, 270}.
    * Always present, including bench pieces.
-   * Assigned randomly at game creation. Carries over unchanged on extraction
+   * Assigned randomly at attempt creation. Carries over unchanged on extraction
    * from bench. Engines MUST write only normalized values — normalization on
    * load is a safety net for invalid or legacy data only.
    */
@@ -208,7 +302,7 @@ export interface PieceState {
    * Invariant P1: placed === true implies clusterId is absent.
    * Engine MUST enforce immediately on transition.
    * MUST be absent for STAGE_BENCH pieces — no clustering on bench.
-   * MUST be absent for all pieces at game creation.
+   * MUST be absent for all pieces at attempt creation.
    */
   clusterId?: string;
   placed: boolean;
@@ -221,47 +315,6 @@ export interface JiggAssembly {
   stages: StageDefinition[];
   pieces: PieceState[];
   // view/camera state is deliberately NOT part of the format.
-  // It is device-scoped, not playthrough-scoped — engines persist it
-  // locally, keyed by JiggGlue.uri.
-}
-
-export interface JiggState {
-  mimetype: "application/jiggstate+zip";
-  glue: JiggGlue;
-  dissection: JiggDissection;
-  assembly: JiggAssembly;
-}
-
-export interface JiggHeader {
-  uri: JiggUri;
-  specVersion: SpecVersion;
-  title: string;
-  displayCredit?: string;
-  aspectRatio?: number;
-  pieceCount: number;
-  placedCount: number;
-  /**
-   * 1 - (clusterCount - 1) / (pieceCount - 1), clamped to [0, 1];
-   * 1.0 when pieceCount === 1.
-   * clusterCount (see §7): distinct persisted clusterIds
-   *   + unplaced pieces with no clusterId (each its own unit)
-   *   + 1 if any piece is placed (the solved region is one unit).
-   */
-  assemblyProgress?: number;
-  playTimeSeconds?: number;
-  /**
-   * SHA-256 of assembly.json, computed over its exact byte contents
-   * as stored in the archive (no reformatting, normalization, or parsing).
-   * Absent if never saved.
-   */
-  assemblyHash?: string;
-  lastSavedAt?: string;
-  // completed is derived: placedCount === pieceCount
-}
-
-export interface Jigg {
-  mimetype: "application/jigg+zip";
-  header: JiggHeader;
-  puzzle: JiggSaw;
-  state?: JiggState;
+  // It is device-scoped, not attempt-scoped — engines persist it
+  // locally, keyed by JiggAttempt.uri.
 }

@@ -9,11 +9,10 @@ Type definitions and file format specification for the `.jigg` file format
 - `spec.md` — Human-readable specification. Documents structure, rationale,
   and architectural decisions.
 
-`spec.md` currently describes the container and document model ahead of
-`types.ts`: the types (`JiggManifest`, `JiggGlue`, `JiggSaw`,
-`JiggDissection`, and a `CoreUriType` union without `artwork`, `cut`,
-`board`, `attempt`) still reflect the previous model until they are updated
-to match.
+`types.ts` matches `spec.md`: the six document types (`JiggManifest`,
+`JiggHeader`, `JiggArtwork`, `JiggCut`, `JiggBoard`, `JiggAttempt`, which
+carries its State as `JiggAssembly`) and a closed `JiggUri` core type list.
+Each document interface's doc comment states its current version stamp.
 
 ## Format
 
