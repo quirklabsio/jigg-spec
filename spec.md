@@ -1006,8 +1006,10 @@ bump, without exception.
 
 - The State shape (`JiggAssembly`) has a production producer (Jigg's local
   session snapshots, stamped `1.0`) and is never covered.
-- The cut geometry (shipped as `JiggDissection` `1.1`, now `JiggCut`) is
-  covered until the first production write of a cut to a real `cuts` table.
+- The cut geometry (shipped as `JiggDissection` `1.1`, now `JiggCut` `1.2`)
+  was covered until the first production write of a cut to a real `cuts`
+  table, which happened on 2026-12-14 (UTC). The exception has ended for
+  `JiggCut`: a breaking change to it is now a major bump.
 
 **Version stamps for this revision are not yet assigned.** This revision
 defines the container and documents in prose; the types that implement it,
@@ -1017,11 +1019,11 @@ coordinate contract (§7) changes how State positions are interpreted, which
 is a breaking change to the State shape. How that change is versioned is
 decided when those types are stamped, not here.
 
-**Transport feeds are not spec documents.** Jigg's internal daily feed (the
-`daily_variant_cuts` table and the `/daily` response's `cut` field) carries
-seam geometry in the §6 canonical form but is a scratch transport, not a
-spec document: it has no `mimetype`, zip entry or `specVersion`, and writing
-to it is not a production write of any document type above.
+**Transport feeds are not spec documents.** Jigg's `/daily` response's
+`cut` field carries seam geometry in the §6 canonical form but is a
+transport, not a spec document: it has no `mimetype`, zip entry or
+`specVersion`. Each stored cut it is read from records the `JiggCut`
+version it was written under.
 
 ---
 
